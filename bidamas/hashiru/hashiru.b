@@ -2336,6 +2336,8 @@ test "a count is left out only for a number or a boolean an operation gave, thro
   assert said(gone, []) == same(gone)
   other = "(let (_ (dup l)) (let (n (length l)) (let (m (+ n 1)) (ret l))))"
   assert said(other, []) == same(other)
+  alone = "(let (_ (dup t)) (ret t))"
+  assert said(alone, []) == same(alone)
   assert length(native_lent(read_forms("(length n)")[0], ["n"])) == 1
 end
 
