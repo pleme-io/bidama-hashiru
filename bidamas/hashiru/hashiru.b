@@ -2187,32 +2187,46 @@ def uncounted(term, known)
   if not head_is?(term, "let")
     term
   else
-    v = to_s(term[1][0])
-    rhs = term[1][1]
-    counted = if v == "_" and (head_is?(rhs, "dup") or head_is?(rhs, "drop"))
-      to_s(rhs[1])
-    end
+    counted = counted_name(term)
     if counted != nil and member?(counted, known)
       uncounted(term[2], known)
-    elsif counted != nil and head_is?(rhs, "dup")
+    elsif counted != nil and head_is?(term[1][1], "dup")
       read_once(term, counted, known)
-    elsif same_answer(slim_rhs(term, known)) != nil
-      [read_forms("ret")[0], same_answer(slim_rhs(term, known))]
     else
-      kept = filter((k) -> k != v, known)
-      body = uncounted(
-        term[2],
-        if plain?(rhs)
-          cons(v, kept)
-        else
-          kept
-        end
-      )
-      if head_is?(rhs, "failed_kept?") and not names?(body, v)
-        body
+      bound_once(term, uncounted_rhs(term[1][1], known), known)
+    end
+  end
+end
+
+def counted_name(term)
+  rhs = term[1][1]
+  if to_s(term[1][0]) == "_" and (head_is?(rhs, "dup") or head_is?(rhs, "drop"))
+    to_s(rhs[1])
+  end
+end
+
+@doc """
+bound_once: a let whose right-hand side is done, with the rest of its term gone through: each part of a term is visited once, so a pass costs what the term is long.
+"""
+def bound_once(term, rhs, known)
+  v = to_s(term[1][0])
+  answer = same_answer([term[0], [term[1][0], rhs], term[2]])
+  if answer != nil
+    [read_forms("ret")[0], answer]
+  else
+    kept = filter((k) -> k != v, known)
+    body = uncounted(
+      term[2],
+      if plain?(rhs)
+        cons(v, kept)
       else
-        [term[0], [term[1][0], uncounted_rhs(rhs, known)], body]
+        kept
       end
+    )
+    if head_is?(rhs, "failed_kept?") and not names?(body, v)
+      body
+    else
+      [term[0], [term[1][0], rhs], body]
     end
   end
 end
@@ -2284,10 +2298,6 @@ def names?(form, name)
   else
     symbol?(form) and to_s(form) == name
   end
-end
-
-def slim_rhs(term, known)
-  [term[0], [term[1][0], uncounted_rhs(term[1][1], known)], term[2]]
 end
 
 def uncounted_rhs(rhs, known)
@@ -13765,4 +13775,31 @@ test "the clock, the advance and the sleep assemble"
   assert length(assemble(append(TIMER_ROUTINES, stand_ins))) > 0
   assert member?("node_time", ZERO_ARITY_WORDS)
   assert length(timer_programs) == 4
+end
+
+test "taking the counts out costs what a term is long, not a power of how deep its ifs go"
+  deep = fn(n)
+    reduce(
+      fn(acc, i)
+        nth(
+          0,
+          read_forms(
+            "(let (t#{i} (< a #{i})) (let (r#{i} (if t#{i} (ret a) #{to_s_forms(acc)})) (ret r#{i})))"
+          )
+        )
+      end,
+      read_forms("(ret 1)")[0],
+      range(0, n)
+    )
+  end
+  nested = deep(60)
+  assert uncounted(nested, []) == nested
+end
+
+def to_s_forms(form)
+  if list?(form)
+    "(#{join(map(to_s_forms, form), " ")})"
+  else
+    to_s(form)
+  end
 end
