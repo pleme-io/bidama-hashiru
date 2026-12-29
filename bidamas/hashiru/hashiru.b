@@ -1277,6 +1277,11 @@ def rc_op(slots, op, args)
         ]
       )
     )
+  elsif op == "failed_kept?"
+    append(
+      tagged_atom(slots, args[0], "rdi"),
+      [{op: "call_label", label: "rt_is_error"}]
+    )
   elsif op == "failed?"
     append(
       tagged_atom(slots, args[0], "rdi"),
@@ -2076,7 +2081,7 @@ def rc_global(g, n)
   else
     marked
   end
-  body = rc_gen(slots, term, :return, n)
+  body = rc_gen(slots, uncounted(term, []), :return, n)
   [
     append(
       *[
@@ -2149,11 +2154,179 @@ def native_lent(rhs, borrowed)
   if list?(rhs) and
       length(rhs) > 0 and
       symbol?(first(rhs)) and
-      not member?(to_s(first(rhs)), NOT_PRIMITIVE)
+      not member?(to_s(first(rhs)), NOT_PRIMITIVE) and
+      not member?(to_s(first(rhs)), NUMBER_OPS)
     filter((x) -> symbol?(x) and member?(to_s(x), borrowed), rest(rhs))
   else
     []
   end
+end
+
+@doc """
+NUMBER_OPS: the operations over tagged numbers that read their arguments and free none (rc_op, RT_MOD), so a borrowed name needs no duplicate before one.
+
+    member?("+", NUMBER_OPS) #=> true
+"""
+NUMBER_OPS = %w[+ - * < > mod]
+
+@doc """
+PLAIN_RESULTS: the operations whose answer is a number or a boolean, which is never counted, whatever they do with their arguments.
+
+    member?("length", PLAIN_RESULTS) #=> true
+"""
+PLAIN_RESULTS = append(NUMBER_OPS, %w[equal? length failed? failed_kept?])
+
+@doc """
+uncounted: a term with the counting taken out that changes no count: a dup or drop of a value never counted (the answer of a PLAIN_RESULTS operation, held in `known`), a dup of what a number operation then only reads, and the dup and drop around a failed? that asks about a value kept after it, which becomes failed_kept?. An if whose branches both answer one name is that name.
+
+    uncounted(read_forms("(let (t (< n 2)) (let (_ (drop t)) (ret 1)))")[0], []) == read_forms("(let (t (< n 2)) (ret 1))")[0] #=> true
+    uncounted(read_forms("(let (_ (drop l)) (ret 1))")[0], []) == read_forms("(let (_ (drop l)) (ret 1))")[0] #=> true
+    uncounted(read_forms("(let (_ (dup n)) (let (t (< n 2)) (ret n)))")[0], []) == read_forms("(let (t (< n 2)) (ret n))")[0] #=> true
+"""
+def uncounted(term, known)
+  if not head_is?(term, "let")
+    term
+  else
+    v = to_s(term[1][0])
+    rhs = term[1][1]
+    counted = if v == "_" and (head_is?(rhs, "dup") or head_is?(rhs, "drop"))
+      to_s(rhs[1])
+    end
+    if counted != nil and member?(counted, known)
+      uncounted(term[2], known)
+    elsif counted != nil and head_is?(rhs, "dup")
+      read_once(term, counted, known)
+    elsif same_answer(slim_rhs(term, known)) != nil
+      [read_forms("ret")[0], same_answer(slim_rhs(term, known))]
+    else
+      kept = filter((k) -> k != v, known)
+      body = uncounted(
+        term[2],
+        if plain?(rhs)
+          cons(v, kept)
+        else
+          kept
+        end
+      )
+      if head_is?(rhs, "failed_kept?") and not names?(body, v)
+        body
+      else
+        [term[0], [term[1][0], uncounted_rhs(rhs, known)], body]
+      end
+    end
+  end
+end
+
+@doc """
+read_once: a term that begins with the dup of a name, that dup left out when the next step only reads the name: a number operation, or a failed?, which then keeps it. Dups of other names may stand between, in any order.
+"""
+def read_once(term, name, known)
+  next = term[2]
+  rhs = if head_is?(next, "let")
+    next[1][1]
+  end
+  asks = head_is?(rhs, "failed?") and to_s(rhs[1]) == name
+  reads = head_of(rhs) != nil and
+    member?(head_of(rhs), NUMBER_OPS) and
+    any?((a) -> to_s(a) == name and symbol?(a), rest(rhs))
+  if asks
+    kept = [read_forms("failed_kept?")[0], rhs[1]]
+    uncounted([next[0], [next[1][0], kept], next[2]], known)
+  elsif reads
+    uncounted(next, known)
+  else
+    [term[0], term[1], uncounted(next, known)]
+  end
+end
+
+@doc """
+head_of: the operation of a right-hand side, or nil when it is an atom.
+
+    head_of(read_forms("(+ a 1)")[0]) #=> "+"
+    head_of(1) #=> nil
+"""
+def head_of(rhs)
+  if list?(rhs) and length(rhs) > 0 and symbol?(first(rhs))
+    to_s(first(rhs))
+  end
+end
+
+def plain?(rhs)
+  head_of(rhs) != nil and member?(head_of(rhs), PLAIN_RESULTS)
+end
+
+@doc """
+same_answer: the name both branches of an if answer, when the term is that if and then its answer; nil for any other term.
+
+    to_s(same_answer(read_forms("(let (r (if c (ret t) (ret t))) (ret r))")[0])) #=> "t"
+    same_answer(read_forms("(let (r (if c (ret t) (ret u))) (ret r))")[0]) #=> nil
+"""
+def same_answer(term)
+  rhs = term[1][1]
+  if head_is?(rhs, "if") and
+      head_is?(term[2], "ret") and
+      to_s(term[2][1]) == to_s(term[1][0]) and
+      bare_answer(rhs[2]) != nil and
+      bare_answer(rhs[2]) == bare_answer(rhs[3])
+    bare_answer(rhs[2])
+  end
+end
+
+def bare_answer(term)
+  if head_is?(term, "ret") and symbol?(term[1])
+    term[1]
+  end
+end
+
+def names?(form, name)
+  if list?(form)
+    any?((x) -> names?(x, name), form)
+  else
+    symbol?(form) and to_s(form) == name
+  end
+end
+
+def slim_rhs(term, known)
+  [term[0], [term[1][0], uncounted_rhs(term[1][1], known)], term[2]]
+end
+
+def uncounted_rhs(rhs, known)
+  if head_is?(rhs, "if")
+    [rhs[0], rhs[1], uncounted(rhs[2], known), uncounted(rhs[3], known)]
+  elsif head_is?(rhs, "try")
+    [rhs[0], uncounted(rhs[1], known), rhs[2]]
+  else
+    rhs
+  end
+end
+
+test "a count is left out only for a number or a boolean an operation gave, through branches, and not once the name is bound again"
+  said = (text, known) -> uncounted(read_forms(text)[0], known)
+  same = (text) -> read_forms(text)[0]
+  assert said(
+    "(let (a (- n 1)) (let (r (gcall \"f\" a)) (let (_ (drop a)) (ret r))))",
+    []
+  ) == same("(let (a (- n 1)) (let (r (gcall \"f\" a)) (ret r)))")
+  assert said(
+    "(let (t (< n 2)) (let (r (if t (let (_ (drop t)) (ret 1)) (let (_ (drop l)) (ret 2)))) (ret r)))",
+    []
+  ) ==
+    same("(let (t (< n 2)) (let (r (if t (ret 1) (let (_ (drop l)) (ret 2)))) (ret r)))")
+  again = "(let (a (- n 1)) (let (a (list 1)) (let (_ (drop a)) (ret 1))))"
+  assert said(again, []) == same(again)
+  held = "(let (l (list 1)) (let (_ (dup l)) (let (n (length l)) (ret n))))"
+  assert said(held, []) == same(held)
+  assert native_lent(read_forms("(+ n 1)")[0], ["n"]) == []
+  asked = "(let (_ (dup t)) (let (c (failed? t)) (let (r (if c (let (_ (drop c)) (ret t)) (let (_ (drop c)) (ret t)))) (ret r))))"
+  assert said(asked, []) == same("(ret t)")
+  used = "(let (_ (dup t)) (let (c (failed? t)) (let (r (if c (ret t) (ret 1))) (ret r))))"
+  assert said(used, []) ==
+    same("(let (c (failed_kept? t)) (let (r (if c (ret t) (ret 1))) (ret r)))")
+  gone = "(let (c (failed? t)) (let (r (if c (ret 1) (ret 2))) (ret r)))"
+  assert said(gone, []) == same(gone)
+  other = "(let (_ (dup l)) (let (n (length l)) (let (m (+ n 1)) (ret l))))"
+  assert said(other, []) == same(other)
+  assert length(native_lent(read_forms("(length n)")[0], ["n"])) == 1
 end
 
 @doc """
@@ -2316,9 +2489,9 @@ def rc_whole(w, mode)
   lending = w[:convention] == :borrow
   native = fn(body)
     if lending
-      lend_natively(body, [])
+      uncounted(lend_natively(body, []), [])
     else
-      body
+      uncounted(body, [])
     end
   end
   base = rc_program(
